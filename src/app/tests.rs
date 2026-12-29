@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::*;
 use crate::test_util::TempTestDir;
@@ -480,4 +480,182 @@ fn render_width_caps_at_max_width() {
     assert_eq!(app.render_width(100), 100);
     // Narrower terminals still wrap to the actual available width.
     assert_eq!(app.render_width(60), 60);
+}
+
+// ── Single-file mode ────────────────────────────────────────────
+
+/// Launch `path` as `mdt <file>` would.
+fn launch(path: &std::path::Path) -> App {
+    let mut app = App::new(path, Color::Reset).unwrap();
+    app.open_launch_file();
+    app
+}
+
+fn canonical(path: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap()
+}
+
+fn press_ctrl_e(app: &mut App) {
+    app.handle_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+}
+
+#[test]
+fn file_launch_starts_in_single_file_mode() {
+    let dir = TempTestDir::new("mdt-test-single-launch");
+    dir.create_file("test.md", "# Test");
+    dir.create_file("other.md", "# Other");
+
+    let app = launch(&dir.path().join("test.md"));
+
+    assert_eq!(app.session_mode, SessionMode::SingleFile);
+    assert_eq!(app.root_path, canonical(dir.path()));
+    assert_eq!(app.document.file_content, "# Test");
+    assert!(app.tree.tree_items.is_empty());
+    assert!(app.tree.path_map.is_empty());
+    assert!(app.tree.tree_state.selected().is_empty());
+    assert!(!app.show_file_tree);
+    assert_eq!(app.focus, Focus::Preview);
+    assert!(app.dir_lock.is_none());
+    assert!(!crate::lock::lock_path_for(&canonical(dir.path())).exists());
+}
+
+#[test]
+fn file_launch_opens_non_markdown_file() {
+    let dir = TempTestDir::new("mdt-test-single-txt");
+    dir.create_file("notes.txt", "plain text");
+
+    let app = launch(&dir.path().join("notes.txt"));
+
+    assert_eq!(app.document.file_content, "plain text");
+    assert!(app.status_message.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn file_launch_resolves_symlink_to_target_parent() {
+    let dir = TempTestDir::new("mdt-test-single-symlink");
+    let target_dir = dir.path().join("target");
+    std::fs::create_dir(&target_dir).unwrap();
+    dir.create_file("target/real.md", "# Real");
+    let link = dir.path().join("link.md");
+    std::os::unix::fs::symlink(target_dir.join("real.md"), &link).unwrap();
+
+    let app = launch(&link);
+
+    assert_eq!(app.root_path, canonical(&target_dir));
+    assert_eq!(app.document.current_file, Some(canonical(&target_dir).join("real.md")));
+}
+
+#[test]
+fn file_launch_opens_dotfile_without_tree_selection() {
+    let dir = TempTestDir::new("mdt-test-single-dotfile");
+    dir.create_file(".hidden.md", "# Hidden");
+    dir.create_file("visible.md", "# Visible");
+
+    let mut app = launch(&dir.path().join(".hidden.md"));
+    assert_eq!(app.document.file_content, "# Hidden");
+
+    press_ctrl_e(&mut app);
+
+    assert_eq!(app.session_mode, SessionMode::Directory);
+    assert!(app.tree.tree_state.selected().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn app_new_rejects_fifo() {
+    let dir = TempTestDir::new("mdt-test-fifo");
+    let fifo = dir.path().join("pipe.md");
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success());
+
+    let err = App::new(&fifo, Color::Reset).err().unwrap();
+
+    assert!(err.to_string().contains("not a regular file or directory"));
+}
+
+#[test]
+fn launch_file_honors_max_file_size() {
+    let dir = TempTestDir::new("mdt-test-single-max-size");
+    dir.create_file("test.md", "# A heading longer than the limit");
+
+    let mut app = App::new(&dir.path().join("test.md"), Color::Reset).unwrap();
+    app.max_file_size = 10;
+    app.open_launch_file();
+
+    assert!(app.status_message.contains("File too large"));
+    assert!(app.document.current_file.is_none());
+}
+
+#[test]
+fn ctrl_e_enters_directory_mode_and_selects_open_file() {
+    let dir = TempTestDir::new("mdt-test-single-space-e");
+    dir.create_file("a.md", "# A");
+    dir.create_file("b.md", "# B");
+    let mut app = launch(&dir.path().join("b.md"));
+
+    press_ctrl_e(&mut app);
+
+    assert_eq!(app.session_mode, SessionMode::Directory);
+    assert!(app.dir_lock.is_some());
+    assert!(crate::lock::lock_path_for(&canonical(dir.path())).exists());
+    assert_eq!(app.tree.tree_items.len(), 2);
+    assert_eq!(app.tree.path_map.len(), 2);
+    assert_eq!(app.tree.tree_state.selected(), ["b.md".to_string()]);
+    assert!(app.show_file_tree);
+    assert_eq!(app.focus, Focus::FileList);
+}
+
+#[test]
+fn ctrl_e_with_locked_directory_stays_in_single_file_mode() {
+    let dir = TempTestDir::new("mdt-test-single-locked");
+    dir.create_file("test.md", "# Test");
+    let _other = crate::lock::DirLock::acquire(&canonical(dir.path())).unwrap();
+    let mut app = launch(&dir.path().join("test.md"));
+
+    press_ctrl_e(&mut app);
+
+    assert!(app.status_message.contains("another mdt instance is already running on"));
+    assert_eq!(app.session_mode, SessionMode::SingleFile);
+    assert!(app.dir_lock.is_none());
+    assert!(app.tree.tree_items.is_empty());
+    assert!(app.tree.path_map.is_empty());
+    assert!(!app.show_file_tree);
+    assert_eq!(app.focus, Focus::Preview);
+    assert!(crate::lock::lock_path_for(&canonical(dir.path())).exists());
+}
+
+#[test]
+fn second_ctrl_e_only_hides_the_tree() {
+    let dir = TempTestDir::new("mdt-test-single-space-e-twice");
+    dir.create_file("test.md", "# Test");
+    let mut app = launch(&dir.path().join("test.md"));
+
+    press_ctrl_e(&mut app);
+    press_ctrl_e(&mut app);
+
+    assert!(!app.show_file_tree);
+    assert_eq!(app.focus, Focus::Preview);
+    assert_eq!(app.session_mode, SessionMode::Directory);
+    assert!(app.dir_lock.is_some());
+    assert!(!app.tree.path_map.is_empty());
+}
+
+#[test]
+fn ff_is_refused_until_directory_mode() {
+    let dir = TempTestDir::new("mdt-test-single-ff");
+    dir.create_file("test.md", "# Test");
+    let mut app = launch(&dir.path().join("test.md"));
+
+    app.handle_event(key_event(KeyCode::Char('f')));
+    app.handle_event(key_event(KeyCode::Char('f')));
+    assert!(matches!(app.overlay, Overlay::None));
+    assert!(app.status_message.contains("Ctrl+e"));
+
+    press_ctrl_e(&mut app);
+    app.handle_event(key_event(KeyCode::Char('f')));
+    app.handle_event(key_event(KeyCode::Char('f')));
+
+    assert!(matches!(app.overlay, Overlay::FileFinder));
+    assert_eq!(app.file_finder.results.len(), 1);
 }

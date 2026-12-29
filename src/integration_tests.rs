@@ -10,7 +10,7 @@ use ratatui::layout::Position;
 use ratatui::style::Color;
 use ratatui::Terminal;
 
-use crate::app::{App, AppMode, Focus};
+use crate::app::{App, AppMode, Focus, SessionMode};
 use crate::test_util::TempTestDir;
 use crate::ui;
 
@@ -394,20 +394,23 @@ fn ctrl_d_u_half_page_scroll() {
 // ── Opening a single file from the command line ─────────────────────────
 
 #[test]
-fn file_argument_roots_tree_at_parent_and_opens_file() {
+fn file_argument_opens_single_file_session() {
     let dir = TempTestDir::new("mdt-integ-file-arg");
     dir.create_file("a.md", "# Alpha");
     dir.create_file("note.md", "# Note Heading\n\nNote body text.");
 
     let file_path = dir.path().join("note.md");
     let mut app = App::new(&file_path, Color::Reset).unwrap();
+    app.open_launch_file();
 
+    // Single-file mode: the parent is the root, but nothing in it is scanned or locked.
     let root = std::fs::canonicalize(dir.path()).unwrap();
-    assert_eq!(app.root_path, root, "tree should be rooted at the file's directory");
+    assert_eq!(app.root_path, root);
+    assert_eq!(app.session_mode, SessionMode::SingleFile);
     assert_eq!(app.document.current_file.as_deref(), Some(root.join("note.md").as_path()));
     assert_eq!(app.focus, Focus::Preview);
-    assert!(app.tree.path_map.contains_key("a.md"));
-    assert_eq!(app.tree.tree_state.selected(), &["note.md".to_string()]);
+    assert!(app.tree.path_map.is_empty());
+    assert!(app.dir_lock.is_none());
 
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -423,13 +426,13 @@ fn file_argument_non_md_file_still_opens() {
     dir.create_file("plain.txt", "# Plain Text\n\nNot markdown by extension.");
 
     let mut app = App::new(&dir.path().join("plain.txt"), Color::Reset).unwrap();
+    app.open_launch_file();
 
     let root = std::fs::canonicalize(dir.path()).unwrap();
     assert_eq!(app.root_path, root);
     assert_eq!(app.document.current_file.as_deref(), Some(root.join("plain.txt").as_path()));
-    // The tree filter hides non-.md files, so the first tree item is selected instead.
-    assert!(!app.tree.path_map.contains_key("plain.txt"));
-    assert_eq!(app.tree.tree_state.selected(), &["readme.md".to_string()]);
+    // Single-file mode shows no tree, so nothing is selected in it.
+    assert!(app.tree.tree_state.selected().is_empty());
 
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -467,6 +470,7 @@ fn max_width_caps_wrapping_for_file_preview() {
     let dir = TempTestDir::new("mdt-integ-max-width-file");
     dir.create_file("lorem.md", &format!("# Title\n\n{LOREM}\n\n- {LOREM}\n"));
     let mut app = App::new(&dir.path().join("lorem.md"), Color::Reset).unwrap();
+    app.open_launch_file();
     let mut terminal = Terminal::new(TestBackend::new(200, 30)).unwrap();
 
     terminal.draw(|f| ui::draw(f, &mut app)).unwrap();

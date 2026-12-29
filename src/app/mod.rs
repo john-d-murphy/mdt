@@ -21,12 +21,13 @@ use std::time::{Duration, Instant};
 use tui_tree_widget::TreeState;
 
 use crate::file_tree;
+use crate::lock::DirLock;
 use crate::markdown::{
     deduplicate_links, render_markdown_blocks, render_markdown_blocks_with_source_map,
     rewrap_blocks, ImageLayout,
 };
 
-pub use types::{AppMode, Focus};
+pub use types::{AppMode, Focus, SessionMode};
 pub(crate) use types::{FileOp, Overlay, SplitOrientation};
 
 pub(crate) use document::{DocumentState, TreeViewState};
@@ -83,6 +84,11 @@ pub struct App {
     /// Set when the note command should be run with the terminal handed over to it, so
     /// that it can open an editor of its own. Only the event loop owns the terminal.
     pub(crate) note_in_editor: bool,
+    pub(crate) session_mode: SessionMode,
+    /// Lock on `root_path`, held only in directory mode.
+    pub(crate) dir_lock: Option<DirLock>,
+    /// File named on the command line, waiting for `open_launch_file`.
+    pub(crate) launch_file: Option<PathBuf>,
 }
 
 impl App {
@@ -108,27 +114,31 @@ impl App {
         u16::try_from(spare).unwrap_or(u16::MAX)
     }
 
-    /// Create a new `App` rooted at `path`.
+    /// Create a new `App` for `path`.
     ///
-    /// If `path` is a file, the tree is rooted at its parent directory and the
-    /// file is opened and selected in the tree (when it appears there).
+    /// A directory becomes the root of a directory session. A regular file starts a
+    /// single-file session rooted at its parent; call [`open_launch_file`](Self::open_launch_file)
+    /// to load it.
     pub fn new(path: &Path, bg_color: ratatui::style::Color) -> anyhow::Result<Self> {
         let canonical = std::fs::canonicalize(path)?;
-        let (root_path, initial_file) = if canonical.is_file() {
-            let parent = canonical
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", canonical.display()))?
-                .to_path_buf();
-            (parent, Some(canonical))
+        let metadata = std::fs::metadata(&canonical)?;
+        let mut tree_items = Vec::new();
+        let mut path_map = HashMap::new();
+        let (root_path, session_mode, launch_file, focus) = if metadata.is_file() {
+            let Some(parent) = canonical.parent() else {
+                anyhow::bail!("file has no parent directory: {}", path.display());
+            };
+            (parent.to_path_buf(), SessionMode::SingleFile, Some(canonical), Focus::Preview)
+        } else if metadata.is_dir() {
+            (tree_items, path_map) = file_tree::build_tree_items(&canonical)?;
+            (canonical, SessionMode::Directory, None, Focus::FileList)
         } else {
-            (canonical, None)
+            anyhow::bail!("not a regular file or directory: {}", path.display());
         };
-
-        let (tree_items, path_map) = file_tree::build_tree_items(&root_path)?;
         let mut tree_state = TreeState::default();
         // Files passed on the command line sit directly under the root, so their
         // tree identifier is just the file name.
-        let initial_id = initial_file
+        let initial_id = launch_file
             .as_ref()
             .and_then(|f| f.file_name())
             .map(|n| n.to_string_lossy().into_owned())
@@ -144,7 +154,7 @@ impl App {
         // (which forces an immediate re-wrap on the next draw frame).
         let (init_width, init_height) = crossterm::terminal::size().unwrap_or((80, 24));
 
-        let mut app = Self {
+        let app = Self {
             tree: TreeViewState {
                 tree_state,
                 tree_items,
@@ -171,7 +181,7 @@ impl App {
             file_finder: FileFinderState::default(),
             cursor: CursorState { visible: true, last_toggle: Instant::now() },
             mode: AppMode::Normal,
-            focus: Focus::FileList,
+            focus,
             should_quit: false,
             status_message: String::new(),
             pending_key: None,
@@ -196,11 +206,10 @@ impl App {
             note_line: 0,
             note_command: None,
             note_in_editor: false,
+            session_mode,
+            dir_lock: None,
+            launch_file,
         };
-
-        if let Some(file) = initial_file {
-            app.open_file(&file);
-        }
 
         Ok(app)
     }
@@ -270,6 +279,16 @@ impl App {
             note_line: 0,
             note_command: None,
             note_in_editor: false,
+            session_mode: SessionMode::SingleFile,
+            dir_lock: None,
+            launch_file: None,
+        }
+    }
+
+    /// Open the file named on the command line, if any.
+    pub(crate) fn open_launch_file(&mut self) {
+        if let Some(path) = self.launch_file.take() {
+            self.open_file(&path);
         }
     }
 

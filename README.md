@@ -101,7 +101,10 @@ mdt [path] [--max-file-size <bytes>] [--max-width <columns>] [--center] [--no-im
     [--note-command <cmd>]
 ```
 
-Opens the given directory, or opens the given file with the file tree rooted at its directory. Defaults to the current directory if no path is provided.
+Opens the given directory or file. Defaults to the current directory if no path is provided.
+
+- `mdt <dir>` starts in directory mode (`[DIR]` in the status bar): the directory is scanned and locked to one instance.
+- `mdt <file>` starts in single-file mode (`[FILE]`): the file opens with no directory scan and no lock. `Ctrl+e` switches to directory mode, rooted at the file's parent; `ff` is available only there.
 
 | Flag | Description |
 |------|-------------|
@@ -112,7 +115,7 @@ Opens the given directory, or opens the given file with the file tree rooted at 
 | `--note-command <cmd>` | Shell command a right-click makes a note with; also `MDT_NOTE_COMMAND` |
 | `--note-command <cmd>` | Shell command a right-click makes a note with; also `MDT_NOTE_COMMAND` |
 
-When `mdt` starts, you'll see the welcome screen. Press `Ctrl+e` to open the file tree, navigate to a markdown file, and press `Enter` to preview it.
+When `mdt` starts on a directory, you'll see the welcome screen. Press `Ctrl+e` to open the file tree, navigate to a markdown file, and press `Enter` to preview it.
 
 ## Keybindings
 
@@ -136,7 +139,7 @@ When `mdt` starts, you'll see the welcome screen. Press `Ctrl+e` to open the fil
 | `Enter` | Open file / toggle directory |
 | `h` / `Left` | Collapse directory |
 | `l` / `Right` | Expand directory |
-| `Ctrl+e` | Toggle file tree visibility |
+| `Ctrl+e` | Toggle file tree visibility (from single-file mode, also switches to directory mode) |
 | `a` | Create new file |
 | `A` | Create new directory |
 | `d` | Delete file or directory |

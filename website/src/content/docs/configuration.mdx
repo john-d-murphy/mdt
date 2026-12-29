@@ -12,7 +12,14 @@ mdt [path] [--max-file-size <bytes>] [--max-width <columns>] [--center] [--no-im
     [--note-command <cmd>]
 ```
 
-If no path is given, mdt opens the current directory. You can pass a directory to browse or a specific file to open directly. When given a file, mdt opens it immediately, roots the file tree at the file's directory, and selects the file in the tree.
+If no path is given, mdt opens the current directory. What you pass decides the session mode, shown as a tag in the status bar:
+
+| Launch       | Tag      | Behavior                                                                                    |
+| ------------ | -------- | ------------------------------------------------------------------------------------------- |
+| `mdt <dir>`  | `[DIR]`  | Directory mode: the directory is scanned, locked to one instance, and watched recursively    |
+| `mdt <file>` | `[FILE]` | Single-file mode: the file is opened with no directory scan and no lock                      |
+
+In single-file mode only the file's parent directory is watched, not its subdirectories. Press `Ctrl+e` to switch to directory mode, rooted at that parent directory.
 
 ## Reading from stdin
 

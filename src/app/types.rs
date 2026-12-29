@@ -39,6 +39,15 @@ pub enum Focus {
     Preview,
 }
 
+/// What the session covers: one file, or a directory tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    /// One file (or stdin): no directory scan and no lock.
+    SingleFile,
+    /// A scanned, locked directory tree.
+    Directory,
+}
+
 /// Which overlay (if any) is currently displayed.
 ///
 /// These overlays are mutually exclusive — only one can be active at a time.

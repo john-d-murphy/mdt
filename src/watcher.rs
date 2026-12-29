@@ -23,13 +23,24 @@ pub enum FsEvent {
 /// Handle returned by [`spawn_watcher`]; call [`shutdown()`](WatcherHandle::shutdown)
 /// to stop the background thread.
 pub struct WatcherHandle {
-    shutdown_tx: mpsc::Sender<()>,
+    command_tx: mpsc::Sender<WatcherCommand>,
 }
 
 impl WatcherHandle {
     pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(());
+        let _ = self.command_tx.send(WatcherCommand::Shutdown);
     }
+
+    /// Widen a non-recursive watch to the whole tree under the root.
+    pub fn watch_recursive(&self) {
+        let _ = self.command_tx.send(WatcherCommand::WatchRecursive);
+    }
+}
+
+/// Control messages for the watcher thread.
+enum WatcherCommand {
+    Shutdown,
+    WatchRecursive,
 }
 
 /// Internal kind used while coalescing raw notify events.
@@ -47,9 +58,12 @@ const DEBOUNCE_MS: u64 = 300;
 const POLL_MS: u64 = 50;
 
 /// Spawn the watcher thread and return an event receiver + shutdown handle.
-pub fn spawn_watcher(root: &Path) -> anyhow::Result<(mpsc::Receiver<FsEvent>, WatcherHandle)> {
+pub fn spawn_watcher(
+    root: &Path,
+    mode: RecursiveMode,
+) -> anyhow::Result<(mpsc::Receiver<FsEvent>, WatcherHandle)> {
     let (fs_tx, fs_rx) = mpsc::channel::<FsEvent>();
-    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+    let (command_tx, command_rx) = mpsc::channel::<WatcherCommand>();
 
     // Raw channel from notify → debounce thread.
     let (raw_tx, raw_rx) = mpsc::channel::<notify::Event>();
@@ -61,17 +75,23 @@ pub fn spawn_watcher(root: &Path) -> anyhow::Result<(mpsc::Receiver<FsEvent>, Wa
             }
         })?;
 
-    watcher.watch(root, RecursiveMode::Recursive)?;
+    watcher.watch(root, mode)?;
+    let root = root.to_path_buf();
 
     std::thread::Builder::new().name("fs-watcher".into()).spawn(move || {
-        // Keep watcher alive for the lifetime of this thread.
-        let _watcher = watcher;
+        // The thread owns the watcher, keeping it alive for the thread's lifetime.
+        let mut watcher = watcher;
         let mut pending: HashMap<PathBuf, (PendingKind, Instant)> = HashMap::new();
 
         loop {
-            // Check for shutdown.
-            if shutdown_rx.try_recv().is_ok() {
-                break;
+            match command_rx.try_recv() {
+                Ok(WatcherCommand::Shutdown) => break,
+                Ok(WatcherCommand::WatchRecursive) => {
+                    // Unwatch first: watching again on top duplicates the path on macOS.
+                    let _ = watcher.unwatch(&root);
+                    let _ = watcher.watch(&root, RecursiveMode::Recursive);
+                }
+                Err(_) => {}
             }
 
             // Drain all available raw events.
@@ -98,7 +118,7 @@ pub fn spawn_watcher(root: &Path) -> anyhow::Result<(mpsc::Receiver<FsEvent>, Wa
         }
     })?;
 
-    Ok((fs_rx, WatcherHandle { shutdown_tx }))
+    Ok((fs_rx, WatcherHandle { command_tx }))
 }
 
 /// Returns `true` if the path should be ignored (dotfiles, swap files, etc.).

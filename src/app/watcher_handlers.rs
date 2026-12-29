@@ -53,18 +53,19 @@ impl App {
             return;
         }
 
+        // Vim save pattern: delete + rename → Create event for the file we already have open.
+        // Checked before the markdown filter because any text file can be opened by name.
+        if self.document.current_file.as_deref() == Some(path) {
+            self.handle_file_modified(path);
+            return;
+        }
+
         // Non-directories must be markdown files.
         if !is_dir {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !file_tree::has_md_extension(name) {
                 return;
             }
-        }
-
-        // Vim save pattern: delete + rename → Create event for the file we already have open.
-        if self.document.current_file.as_deref() == Some(path) {
-            self.handle_file_modified(path);
-            return;
         }
 
         self.refresh_tree_add(path, is_dir, None);
@@ -297,5 +298,54 @@ mod tests {
 
         assert_eq!(app.document.current_file, Some(new_path));
         assert!(app.status_message.contains("renamed"));
+    }
+
+    // ── single-file mode ─────────────────────────────────────────
+
+    /// Launch `name` as `mdt <file>` would, returning the app and canonical path.
+    fn launch_file(dir: &TempTestDir, name: &str) -> (App, std::path::PathBuf) {
+        dir.create_file(name, "# Old");
+        let file = std::fs::canonicalize(dir.path().join(name)).unwrap();
+        let mut app = App::new(&file, Color::Reset).unwrap();
+        app.open_launch_file();
+        (app, file)
+    }
+
+    #[test]
+    fn single_file_create_event_leaves_tree_empty() {
+        let dir = TempTestDir::new("mdt-wh-single-create");
+        let (mut app, file) = launch_file(&dir, "test.md");
+
+        let other = file.with_file_name("other.md");
+        std::fs::write(&other, "# Other").unwrap();
+        app.handle_fs_event(FsEvent::EntryCreated { path: other, is_dir: false });
+
+        assert!(app.tree.path_map.is_empty());
+        assert!(app.tree.tree_items.is_empty());
+    }
+
+    #[test]
+    fn single_file_modify_event_reloads() {
+        let dir = TempTestDir::new("mdt-wh-single-modify");
+        let (mut app, file) = launch_file(&dir, "test.md");
+
+        std::fs::write(&file, "# New").unwrap();
+        app.handle_fs_event(FsEvent::FileModified(file));
+
+        assert_eq!(app.document.file_content, "# New");
+        assert_eq!(app.status_message, "reloaded");
+    }
+
+    #[test]
+    fn non_md_delete_and_recreate_reloads() {
+        let dir = TempTestDir::new("mdt-wh-single-recreate");
+        let (mut app, file) = launch_file(&dir, "notes.txt");
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "# New").unwrap();
+        app.handle_fs_event(FsEvent::EntryCreated { path: file, is_dir: false });
+
+        assert_eq!(app.document.file_content, "# New");
+        assert_eq!(app.status_message, "reloaded");
     }
 }

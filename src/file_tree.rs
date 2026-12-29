@@ -41,7 +41,14 @@ fn build_items_recursive(
 
     let mut raw: Vec<(String, PathBuf, bool)> = Vec::new();
 
-    for result in fs::read_dir(dir)? {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // Skip an unreadable subdirectory; an unreadable root is still an error.
+        Err(_) if dir != root => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+
+    for result in entries {
         let de = result?;
         let name = de.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
@@ -279,5 +286,32 @@ mod tests {
         let (items, map) = build_tree_items(dir.path()).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(map.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_tree_items_skips_unreadable_subdirectory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempTestDir::new("mdt-test-ft-unreadable");
+        dir.create_file("notes.md", "# Notes");
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        dir.create_file("locked/secret.md", "# Secret");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Root ignores permission bits, so there is nothing to test.
+        let readable_anyway = fs::read_dir(&locked).is_ok();
+        let result = build_tree_items(dir.path());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if readable_anyway {
+            eprintln!("skipped: running as root, directory permissions are not enforced");
+            return;
+        }
+
+        let (items, map) = result.unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(map.contains_key("notes.md"));
+        assert!(!map.contains_key("locked"));
     }
 }

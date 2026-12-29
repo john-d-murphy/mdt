@@ -7,13 +7,17 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 
 use super::types::Overlay;
-use super::App;
+use super::{App, SessionMode};
 
 impl App {
     /// Open the file finder overlay, populating results with all files.
     pub(crate) fn open_file_finder(&mut self) {
         if self.stdin_mode {
             self.status_message = "Not available (stdin)".to_string();
+            return;
+        }
+        if self.session_mode == SessionMode::SingleFile {
+            self.status_message = "Single file: press Ctrl+e for directory mode".to_string();
             return;
         }
         self.file_finder.query.clear();

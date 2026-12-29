@@ -5,6 +5,7 @@ mod images;
 mod input;
 #[cfg(test)]
 mod integration_tests;
+mod lock;
 mod markdown;
 mod palette;
 mod svg;
@@ -14,7 +15,7 @@ mod ui;
 mod watcher;
 
 use std::io::{self, IsTerminal, Read as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -24,11 +25,13 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use notify::RecursiveMode;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use app::App;
+use app::{App, SessionMode};
 use images::ImageState;
+use lock::DirLock;
 use ratatui_image::picker::Picker;
 
 const EVENT_POLL_MS: u64 = 50;
@@ -113,15 +116,13 @@ fn main() -> anyhow::Result<()> {
     };
 
     // Branch: stdin mode vs file mode.
-    let (mut app, lock_path, lock_file, fs_rx, watcher_handle) = if let Some(content) =
-        stdin_content
-    {
+    let (mut app, fs_rx, watcher_handle) = if let Some(content) = stdin_content {
         let mut app = App::from_stdin(content, bg_color);
         app.max_file_size = cli.max_file_size;
         app.max_width = cli.max_width.map(usize::from);
         app.center = cli.center;
         app.note_command.clone_from(&cli.note_command);
-        (app, None, None, None, None)
+        (app, None, None)
     } else {
         let mut app = App::new(&path, bg_color)?;
         app.max_file_size = cli.max_file_size;
@@ -129,20 +130,21 @@ fn main() -> anyhow::Result<()> {
         app.center = cli.center;
         app.note_command.clone_from(&cli.note_command);
 
-        // Acquire an advisory lock to prevent concurrent mdt instances on the same directory.
-        // The lock lives in the per-user runtime directory, never inside the tree being
-        // viewed, so opening a file never writes anything next to it.
-        let lock_path = lock_path_for(&app.root_path);
-        let lock_file =
-            std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&lock_path)?;
-        use fs2::FileExt;
-        if lock_file.try_lock_exclusive().is_err() {
-            anyhow::bail!("another mdt instance is already running on {}", app.root_path.display());
-        }
+        // Directory mode allows one instance per directory; single-file mode takes no lock.
+        let recursive_mode = match app.session_mode {
+            SessionMode::Directory => {
+                app.dir_lock = Some(DirLock::acquire(&app.root_path)?);
+                RecursiveMode::Recursive
+            }
+            SessionMode::SingleFile => RecursiveMode::NonRecursive,
+        };
 
         // Spawn filesystem watcher for auto-reload.
-        let (rx, handle) = watcher::spawn_watcher(&app.root_path)?;
-        (app, Some(lock_path), Some(lock_file), Some(rx), Some(handle))
+        let (rx, handle) = watcher::spawn_watcher(&app.root_path, recursive_mode)?;
+
+        // Opened after `max_file_size` is set so the limit applies to it.
+        app.open_launch_file();
+        (app, Some(rx), Some(handle))
     };
 
     // --- Terminal setup ---
@@ -160,9 +162,8 @@ fn main() -> anyhow::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    // Install panic hook to restore terminal and clean up lock file on panic
+    // Install panic hook to restore terminal on panic (the lock file is removed by `Drop`)
     let original_hook = std::panic::take_hook();
-    let panic_lock_path = lock_path.clone();
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
         let _ = execute!(
@@ -171,9 +172,6 @@ fn main() -> anyhow::Result<()> {
             DisableMouseCapture,
             crossterm::cursor::Show
         );
-        if let Some(ref p) = panic_lock_path {
-            let _ = std::fs::remove_file(p);
-        }
         original_hook(panic_info);
     }));
 
@@ -183,7 +181,7 @@ fn main() -> anyhow::Result<()> {
     drop(syntax_warmup);
 
     // Run event loop; capture result so we always tear down.
-    let result = run_loop(&mut terminal, &mut app, fs_rx.as_ref());
+    let result = run_loop(&mut terminal, &mut app, fs_rx.as_ref(), watcher_handle.as_ref());
 
     // Stop the watcher thread (if any).
     if let Some(handle) = watcher_handle {
@@ -195,36 +193,7 @@ fn main() -> anyhow::Result<()> {
     execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
     terminal.show_cursor()?;
 
-    // Release advisory lock and clean up lock file (if any).
-    drop(lock_file);
-    if let Some(ref p) = lock_path {
-        let _ = std::fs::remove_file(p);
-    }
-
     result
-}
-
-/// Location of the advisory lock file for a given canonical root directory.
-///
-/// Locks are kept under `$XDG_RUNTIME_DIR/mdt/` (falling back to the system temp
-/// directory), named by a hash of the root path, so mdt never writes into the
-/// directory it is viewing.
-fn lock_path_for(root: &Path) -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("mdt");
-    // Best effort: if this fails, opening the lock file reports the real error.
-    let _ = std::fs::create_dir_all(&dir);
-
-    // FNV-1a: stable across builds so different mdt versions agree on the path.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in root.to_string_lossy().bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    dir.join(format!("{hash:016x}.lock"))
 }
 
 /// Dirty-flag event loop.
@@ -232,8 +201,10 @@ fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     fs_rx: Option<&mpsc::Receiver<watcher::FsEvent>>,
+    watcher_handle: Option<&watcher::WatcherHandle>,
 ) -> anyhow::Result<()> {
     let mut needs_redraw = true;
+    let mut watch_is_shallow = app.session_mode == SessionMode::SingleFile;
 
     loop {
         if needs_redraw {
@@ -276,6 +247,14 @@ fn run_loop(
             needs_redraw = true;
         }
 
+        // Widen the watch once a single-file session switches to directory mode.
+        if watch_is_shallow && app.session_mode == SessionMode::Directory {
+            if let Some(handle) = watcher_handle {
+                handle.watch_recursive();
+            }
+            watch_is_shallow = false;
+        }
+
         // Drain filesystem watcher events.
         if let Some(rx) = fs_rx {
             while let Ok(fs_event) = rx.try_recv() {
@@ -310,28 +289,6 @@ fn run_loop(
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lock_path_is_outside_the_viewed_tree() {
-        let root = Path::new("/some/project/docs");
-        let lock = lock_path_for(root);
-        assert!(!lock.starts_with(root), "lock must not be written inside the root: {lock:?}");
-        assert_eq!(lock.extension().and_then(|e| e.to_str()), Some("lock"));
-        assert_eq!(lock.parent().and_then(Path::file_name).and_then(|n| n.to_str()), Some("mdt"));
-    }
-
-    #[test]
-    fn lock_path_is_stable_per_root_and_distinct_across_roots() {
-        let a = Path::new("/some/project/docs");
-        let b = Path::new("/some/project/notes");
-        assert_eq!(lock_path_for(a), lock_path_for(a));
-        assert_ne!(lock_path_for(a), lock_path_for(b));
-    }
 }
 
 /// With the markdown read from a pipe, make fd 0 the terminal again: `ratatui-image` reads

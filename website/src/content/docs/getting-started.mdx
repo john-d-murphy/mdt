@@ -40,8 +40,10 @@ Then open a directory or file:
 ```bash
 mdt              # opens current directory
 mdt ~/notes      # opens a specific directory
-mdt README.md    # opens a specific file
+mdt README.md    # opens a specific file in single-file mode
 ```
+
+Opening a file does not scan or lock its directory. The status bar shows `[FILE]`; press `Ctrl+e` to switch to directory mode (`[DIR]`) and show the file tree.
 
 You can also pipe markdown content directly:
 
@@ -50,7 +52,7 @@ echo "# Hello World" | mdt
 cat README.md | mdt
 ```
 
-That's it. You'll see the file tree on the left and a markdown preview on the right. Use `j`/`k` to scroll, `Enter` to open files, and `q` to quit.
+That's it. Press `Ctrl+e` to show the file tree on the left, next to the markdown preview. Use `j`/`k` to scroll, `Enter` to open files, and `q` to quit.
 
 ## Next steps
 

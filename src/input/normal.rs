@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Instant;
 
-use crate::app::{App, AppMode, Focus, Overlay};
+use crate::app::{App, AppMode, Focus, Overlay, SessionMode};
 /// Timeout in milliseconds for composed key sequences (e.g., `gg`, `ff`).
 const DOUBLE_KEY_TIMEOUT_MS: u128 = 500;
 
@@ -249,6 +249,9 @@ impl App {
 
     pub(crate) fn toggle_file_tree(&mut self) {
         if self.stdin_mode {
+            return;
+        }
+        if self.session_mode == SessionMode::SingleFile && !self.enter_directory_mode() {
             return;
         }
         self.show_file_tree = !self.show_file_tree;

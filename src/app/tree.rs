@@ -3,10 +3,55 @@
 use std::path::Path;
 
 use crate::file_tree;
+use crate::lock::DirLock;
 
-use super::App;
+use super::{App, SessionMode};
 
 impl App {
+    /// Switch from single-file to directory mode: lock the root, then scan it.
+    ///
+    /// On failure only `status_message` changes and `false` is returned.
+    pub(crate) fn enter_directory_mode(&mut self) -> bool {
+        if self.dir_lock.is_some() {
+            return true;
+        }
+        // Dropping `lock` on the error path below releases it.
+        let lock = match DirLock::acquire(&self.root_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                self.status_message = format!("{e:#}");
+                return false;
+            }
+        };
+        let (tree_items, path_map) = match file_tree::build_tree_items(&self.root_path) {
+            Ok(tree) => tree,
+            Err(e) => {
+                self.status_message = format!("{e:#}");
+                return false;
+            }
+        };
+
+        // An open file that is not in the tree (dotfile, non-markdown) gets no selection.
+        let selected = match self.document.current_file.as_deref() {
+            Some(file) => {
+                Some(self.relative_path_str(file)).filter(|rel| path_map.contains_key(rel))
+            }
+            None => tree_items.first().map(|item| item.identifier().clone()),
+        };
+        if let Some(id) = selected {
+            self.tree.tree_state.select(vec![id]);
+        }
+
+        self.tree.tree_items = tree_items;
+        self.tree.path_map = path_map;
+        self.tree.filtered_tree_items = None;
+        self.tree.filtered_path_map = None;
+        self.dir_lock = Some(lock);
+        self.session_mode = SessionMode::Directory;
+        self.status_message.clear();
+        true
+    }
+
     /// Refresh the tree after adding a new file or directory.
     ///
     /// Updates `path_map` in-place and rebuilds the tree structure without
@@ -18,6 +63,10 @@ impl App {
         is_dir: bool,
         select_id: Option<&str>,
     ) {
+        if self.session_mode == SessionMode::SingleFile {
+            return;
+        }
+
         // Only directories and .md files belong in the tree.
         if !is_dir {
             let name = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -35,6 +84,10 @@ impl App {
 
     /// Refresh the tree after deleting a file or directory.
     pub(crate) fn refresh_tree_remove(&mut self, abs_path: &Path, select_id: Option<&str>) {
+        if self.session_mode == SessionMode::SingleFile {
+            return;
+        }
+
         let rel = self.relative_path_str(abs_path);
         self.tree.path_map.remove(&rel);
         let prefix = format!("{rel}/");
@@ -51,6 +104,10 @@ impl App {
         is_dir: bool,
         select_id: Option<&str>,
     ) {
+        if self.session_mode == SessionMode::SingleFile {
+            return;
+        }
+
         // Only directories and .md files belong in the tree.
         if !is_dir {
             let name = new_abs.file_name().and_then(|n| n.to_str()).unwrap_or("");
