@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 
 use tui_tree_widget::TreeState;
 
-use crate::file_tree;
 use crate::lock::DirLock;
 use crate::markdown::{
     deduplicate_links, render_markdown_blocks, render_markdown_blocks_with_source_map,
     rewrap_blocks, ImageLayout,
 };
+use crate::{file_ops, file_tree};
 
 pub use types::{AppMode, Focus, SessionMode};
 pub(crate) use types::{FileOp, Overlay, SplitOrientation};
@@ -87,6 +87,7 @@ pub struct App {
     pub(crate) session_mode: SessionMode,
     /// Lock on `root_path`, held only in directory mode.
     pub(crate) dir_lock: Option<DirLock>,
+    pub(crate) watcher: Option<crate::watcher::WatcherHandle>,
     /// File named on the command line, waiting for `open_launch_file`.
     pub(crate) launch_file: Option<PathBuf>,
 }
@@ -164,6 +165,7 @@ impl App {
             },
             document: DocumentState {
                 current_file: None,
+                file_missing: false,
                 file_content: String::new(),
                 rendered_lines: Vec::new(),
                 rendered_lines_lower: Vec::new(),
@@ -208,6 +210,7 @@ impl App {
             note_in_editor: false,
             session_mode,
             dir_lock: None,
+            watcher: None,
             launch_file,
         };
 
@@ -225,6 +228,7 @@ impl App {
 
         let mut document = DocumentState {
             current_file: None,
+            file_missing: false,
             file_content: content,
             rendered_lines: rendered,
             rendered_lines_lower: Vec::new(),
@@ -281,6 +285,7 @@ impl App {
             note_in_editor: false,
             session_mode: SessionMode::SingleFile,
             dir_lock: None,
+            watcher: None,
             launch_file: None,
         }
     }
@@ -404,26 +409,12 @@ impl App {
 
     /// Read a file, render its markdown, and store the result.
     pub(crate) fn open_file(&mut self, path: &Path) {
-        let limit = self.max_file_size;
-        if let Ok(metadata) = std::fs::metadata(path) {
-            if metadata.len() > limit {
-                let mb = limit / 1_000_000;
-                self.status_message = format!("File too large (>{mb}MB)");
-                return;
-            }
-        }
-
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
+        let content = match file_ops::read_text_file(path, self.max_file_size) {
+            Ok(content) => content,
             Err(e) => {
                 self.status_message = format!("Error: {e}");
                 return;
             }
-        };
-
-        let Ok(content) = String::from_utf8(bytes) else {
-            self.status_message = "Binary file, cannot preview".to_string();
-            return;
         };
 
         let (blocks, links) = render_markdown_blocks(&content, path.parent());
@@ -442,6 +433,7 @@ impl App {
         self.document.links = links;
         self.document.file_content = content;
         self.document.current_file = Some(path.to_path_buf());
+        self.document.file_missing = false;
         self.document.scroll_offset = 0;
         self.document.rebuild_heading_index();
         self.status_message.clear();

@@ -2,11 +2,11 @@
 
 use std::path::Path;
 
-use crate::file_tree;
 use crate::markdown::{deduplicate_links, render_markdown_blocks, rewrap_blocks};
 use crate::watcher::FsEvent;
+use crate::{file_ops, file_tree};
 
-use super::App;
+use super::{App, SessionMode};
 
 impl App {
     /// Dispatch a filesystem event to the appropriate handler.
@@ -27,12 +27,29 @@ impl App {
             return;
         }
 
-        let Ok(new_content) = std::fs::read_to_string(path) else {
-            return;
+        let new_content = match file_ops::read_text_file(path, self.max_file_size) {
+            Ok(content) => content,
+            Err(e)
+                if self.session_mode == SessionMode::SingleFile
+                    && e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                self.document.file_missing = true;
+                self.status_message = "File deleted".to_string();
+                return;
+            }
+            Err(e) => {
+                self.status_message = format!("Error reloading: {e}");
+                return;
+            }
         };
 
+        let was_missing = std::mem::take(&mut self.document.file_missing);
         // Content equality check: skip if nothing actually changed (e.g. our own save triggered this).
         if new_content == self.document.file_content {
+            if was_missing {
+                self.status_message = "File restored".to_string();
+            }
             return;
         }
 
@@ -48,34 +65,32 @@ impl App {
     }
 
     fn handle_entry_created(&mut self, path: &Path, is_dir: bool) {
-        // Must be under root_path.
-        if !path.starts_with(&self.root_path) {
-            return;
-        }
-
         // Vim save pattern: delete + rename → Create event for the file we already have open.
         // Checked before the markdown filter because any text file can be opened by name.
         if self.document.current_file.as_deref() == Some(path) {
             self.handle_file_modified(path);
-            return;
-        }
-
-        // Non-directories must be markdown files.
-        if !is_dir {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !file_tree::has_md_extension(name) {
+            if self.tree.path_map.contains_key(&self.relative_path_str(path)) {
                 return;
             }
         }
 
-        self.refresh_tree_add(path, is_dir, None);
+        if self.is_watched_tree_entry(path, is_dir) {
+            self.refresh_tree_add(path, is_dir, None);
+        }
     }
 
     fn handle_entry_removed(&mut self, path: &Path) {
-        self.refresh_tree_remove(path, None);
+        if self.is_watched_tree_entry(path, true) {
+            self.refresh_tree_remove(path, None);
+        }
 
         if self.document.current_file.as_deref() == Some(path) {
-            self.document.clear();
+            if self.session_mode == SessionMode::SingleFile {
+                // Keep the explicit target and last good content while it is absent.
+                self.document.file_missing = true;
+            } else {
+                self.document.clear();
+            }
             self.status_message = "File deleted".to_string();
         }
     }
@@ -83,32 +98,43 @@ impl App {
     fn handle_entry_renamed(&mut self, from: &Path, to: &Path) {
         let is_dir = to.is_dir();
 
-        if is_dir {
-            self.refresh_tree_move(from, to, true, None);
-        } else {
-            // Non-directories must be markdown files to appear in the tree.
-            let to_name = to.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let from_name = from.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let to_is_md = file_tree::has_md_extension(to_name);
-            let from_is_md = file_tree::has_md_extension(from_name);
-
-            if from_is_md && to_is_md {
-                self.refresh_tree_move(from, to, false, None);
-            } else if from_is_md {
-                self.refresh_tree_remove(from, None);
-            } else if to_is_md {
-                self.refresh_tree_add(to, false, None);
-            }
-            // Neither is .md — ignore entirely.
+        match (self.is_watched_tree_entry(from, is_dir), self.is_watched_tree_entry(to, is_dir)) {
+            (true, true) => self.refresh_tree_move(from, to, is_dir, None),
+            (true, false) => self.refresh_tree_remove(from, None),
+            (false, true) => self.refresh_tree_add(to, is_dir, None),
+            (false, false) => {}
         }
 
         if self.document.current_file.as_deref() == Some(from) {
+            if self.session_mode == SessionMode::SingleFile && from.is_file() {
+                // Some editors move the original aside and then install its replacement.
+                self.handle_file_modified(from);
+                return;
+            }
             self.document.current_file = Some(to.to_path_buf());
             self.status_message = format!(
                 "File renamed → {}",
                 to.file_name().and_then(|n| n.to_str()).unwrap_or("?")
             );
+        } else if self.document.current_file.as_deref() == Some(to) {
+            self.handle_file_modified(to);
         }
+    }
+
+    /// Tree discovery excludes dot paths and non-Markdown files. Document events
+    /// are handled independently because an explicit path can open either.
+    fn is_watched_tree_entry(&self, path: &Path, is_dir: bool) -> bool {
+        if self.session_mode != SessionMode::Directory {
+            return false;
+        }
+        let Ok(relative) = path.strip_prefix(&self.root_path) else {
+            return false;
+        };
+        let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        (is_dir || file_tree::has_md_extension(name))
+            && relative.iter().all(|part| part.to_str().is_some_and(|part| !part.starts_with('.')))
     }
 
     /// Re-render preview from new file content, preserving scroll position.
@@ -342,10 +368,66 @@ mod tests {
         let (mut app, file) = launch_file(&dir, "notes.txt");
 
         std::fs::remove_file(&file).unwrap();
+        app.handle_fs_event(FsEvent::EntryRemoved(file.clone()));
+        assert_eq!(app.document.current_file.as_deref(), Some(file.as_path()));
+        assert_eq!(app.status_message, "File deleted");
+
         std::fs::write(&file, "# New").unwrap();
         app.handle_fs_event(FsEvent::EntryCreated { path: file, is_dir: false });
 
         assert_eq!(app.document.file_content, "# New");
         assert_eq!(app.status_message, "reloaded");
+    }
+
+    #[test]
+    fn path_only_event_marks_missing_file_and_recovers_identical_content() {
+        let dir = TempTestDir::new("mdt-wh-path-only");
+        let (mut app, path) = launch_file(&dir, "notes.txt");
+        std::fs::remove_file(&path).unwrap();
+        app.handle_fs_event(FsEvent::FileModified(path.clone()));
+        assert_eq!(app.status_message, "File deleted");
+
+        std::fs::write(&path, "# Old").unwrap();
+        app.handle_fs_event(FsEvent::FileModified(path));
+        assert_eq!(app.status_message, "File restored");
+    }
+
+    #[test]
+    fn paired_rename_to_open_file_reloads() {
+        let dir = TempTestDir::new("mdt-wh-single-rename");
+        let (mut app, to) = launch_file(&dir, "notes.txt");
+        let from = to.with_file_name(".replacement");
+        std::fs::write(&from, "# New").unwrap();
+        std::fs::rename(&from, &to).unwrap();
+
+        app.handle_fs_event(FsEvent::EntryRenamed { from, to });
+
+        assert_eq!(app.document.file_content, "# New");
+    }
+
+    #[test]
+    fn external_reload_respects_size_limit() {
+        let dir = TempTestDir::new("mdt-wh-single-size");
+        let (mut app, path) = launch_file(&dir, "notes.txt");
+        app.max_file_size = 5;
+        std::fs::write(&path, "# Now oversized").unwrap();
+
+        app.handle_fs_event(FsEvent::FileModified(path));
+
+        assert_eq!(app.document.file_content, "# Old");
+        assert!(app.status_message.contains("File too large"));
+    }
+
+    #[test]
+    fn open_dotfile_reloads_without_becoming_a_tree_entry() {
+        let dir = TempTestDir::new("mdt-wh-dotfile");
+        let (mut app, path) = launch_file(&dir, ".notes.md");
+        assert!(app.enter_directory_mode());
+        std::fs::write(&path, "# Updated").unwrap();
+        app.handle_fs_event(FsEvent::FileModified(path.clone()));
+
+        assert_eq!(app.document.file_content, "# Updated");
+        app.handle_fs_event(FsEvent::EntryCreated { path, is_dir: false });
+        assert!(!app.tree.path_map.contains_key(".notes.md"));
     }
 }

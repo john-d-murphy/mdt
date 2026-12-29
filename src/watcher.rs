@@ -1,7 +1,6 @@
 //! File-system watcher with debounced event delivery.
 //!
-//! A background thread owns a [`notify::RecommendedWatcher`], coalesces raw
-//! events over a 300 ms window (to absorb vim's write-tmp-rename pattern), and
+//! A background thread coalesces raw events over a 300 ms window and
 //! sends [`FsEvent`] values to the main thread via `std::sync::mpsc`.
 
 use std::collections::HashMap;
@@ -9,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use anyhow::Context as _;
+use notify::event::{CreateKind, ModifyKind, RenameMode};
+use notify::{EventKind, RecursiveMode, Watcher};
 
 /// High-level filesystem event delivered to the application.
 #[derive(Debug)]
@@ -20,27 +21,62 @@ pub enum FsEvent {
     EntryRenamed { from: PathBuf, to: PathBuf },
 }
 
-/// Handle returned by [`spawn_watcher`]; call [`shutdown()`](WatcherHandle::shutdown)
-/// to stop the background thread.
+/// Owns the active watch and the sender that keeps the debounce thread alive.
 pub struct WatcherHandle {
-    command_tx: mpsc::Sender<WatcherCommand>,
+    raw_tx: mpsc::Sender<notify::Event>,
+    watcher: Box<dyn Watcher>,
 }
 
 impl WatcherHandle {
-    pub fn shutdown(&self) {
-        let _ = self.command_tx.send(WatcherCommand::Shutdown);
-    }
-
-    /// Widen a non-recursive watch to the whole tree under the root.
-    pub fn watch_recursive(&self) {
-        let _ = self.command_tx.send(WatcherCommand::WatchRecursive);
+    /// Start receiving recursive events before taking the tree snapshot. Keep the
+    /// shallow watch active until both registration and the scan succeed.
+    pub(crate) fn scan_with_recursive_watch<T>(
+        &mut self,
+        root: &Path,
+        scan: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let watcher = start_watch(root, RecursiveMode::Recursive, &self.raw_tx)?;
+        let tree = scan()?;
+        self.watcher = watcher;
+        Ok(tree)
     }
 }
 
-/// Control messages for the watcher thread.
-enum WatcherCommand {
-    Shutdown,
-    WatchRecursive,
+fn start_watch(
+    root: &Path,
+    mode: RecursiveMode,
+    raw_tx: &mpsc::Sender<notify::Event>,
+) -> anyhow::Result<Box<dyn Watcher>> {
+    let forward_events = || {
+        let tx = raw_tx.clone();
+        move |result: notify::Result<notify::Event>| {
+            if let Ok(event) = result {
+                let _ = tx.send(event);
+            }
+        }
+    };
+    let mut watcher = notify::recommended_watcher(forward_events())?;
+    let result = watcher.watch(root, mode);
+    // inotify aborts the whole registration on an inaccessible child.
+    // PollWatcher skips unreadable subtrees and still observes the accessible ones.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(error) = &result {
+        let inaccessible_child =
+            matches!(
+                &error.kind,
+                notify::ErrorKind::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+            ) && error.paths.iter().any(|path| path != root && path.starts_with(root));
+        if matches!(mode, RecursiveMode::Recursive) && inaccessible_child {
+            drop(watcher);
+            std::fs::read_dir(root)?;
+            let config = notify::Config::default().with_poll_interval(Duration::from_secs(1));
+            let mut fallback = notify::PollWatcher::new(forward_events(), config)?;
+            fallback.watch(root, mode)?;
+            return Ok(Box::new(fallback));
+        }
+    }
+    result.with_context(|| format!("failed to watch {}", root.display()))?;
+    Ok(Box::new(watcher))
 }
 
 /// Internal kind used while coalescing raw notify events.
@@ -55,7 +91,6 @@ enum PendingKind {
 }
 
 const DEBOUNCE_MS: u64 = 300;
-const POLL_MS: u64 = 50;
 
 /// Spawn the watcher thread and return an event receiver + shutdown handle.
 pub fn spawn_watcher(
@@ -63,45 +98,28 @@ pub fn spawn_watcher(
     mode: RecursiveMode,
 ) -> anyhow::Result<(mpsc::Receiver<FsEvent>, WatcherHandle)> {
     let (fs_tx, fs_rx) = mpsc::channel::<FsEvent>();
-    let (command_tx, command_rx) = mpsc::channel::<WatcherCommand>();
-
-    // Raw channel from notify → debounce thread.
     let (raw_tx, raw_rx) = mpsc::channel::<notify::Event>();
-
-    let mut watcher: RecommendedWatcher =
-        notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
-            if let Ok(event) = res {
-                let _ = raw_tx.send(event);
-            }
-        })?;
-
-    watcher.watch(root, mode)?;
-    let root = root.to_path_buf();
+    let watcher = start_watch(root, mode, &raw_tx)?;
 
     std::thread::Builder::new().name("fs-watcher".into()).spawn(move || {
-        // The thread owns the watcher, keeping it alive for the thread's lifetime.
-        let mut watcher = watcher;
         let mut pending: HashMap<PathBuf, (PendingKind, Instant)> = HashMap::new();
+        let debounce = Duration::from_millis(DEBOUNCE_MS);
 
         loop {
-            match command_rx.try_recv() {
-                Ok(WatcherCommand::Shutdown) => break,
-                Ok(WatcherCommand::WatchRecursive) => {
-                    // Unwatch first: watching again on top duplicates the path on macOS.
-                    let _ = watcher.unwatch(&root);
-                    let _ = watcher.watch(&root, RecursiveMode::Recursive);
+            if let Some(deadline) = pending.values().map(|(_, ts)| *ts + debounce).min() {
+                match raw_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(event) => process_raw_event(&event, &mut pending),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                Err(_) => {}
-            }
-
-            // Drain all available raw events.
-            while let Ok(event) = raw_rx.try_recv() {
+            } else if let Ok(event) = raw_rx.recv() {
                 process_raw_event(&event, &mut pending);
+            } else {
+                break;
             }
 
             // Flush entries older than debounce window.
             let now = Instant::now();
-            let debounce = Duration::from_millis(DEBOUNCE_MS);
             let ready: Vec<PathBuf> = pending
                 .iter()
                 .filter(|(_, (_, ts))| now.duration_since(*ts) >= debounce)
@@ -110,26 +128,15 @@ pub fn spawn_watcher(
 
             for path in ready {
                 if let Some((kind, _)) = pending.remove(&path) {
-                    let _ = fs_tx.send(to_fs_event(path, kind));
+                    if fs_tx.send(to_fs_event(path, kind)).is_err() {
+                        return;
+                    }
                 }
             }
-
-            std::thread::sleep(Duration::from_millis(POLL_MS));
         }
     })?;
 
-    Ok((fs_rx, WatcherHandle { command_tx }))
-}
-
-/// Returns `true` if the path should be ignored (dotfiles, swap files, etc.).
-fn should_ignore(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return true;
-    };
-    name.starts_with('.')
-        || name.ends_with('~')
-        || Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("swp"))
-        || Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("swx"))
+    Ok((fs_rx, WatcherHandle { raw_tx, watcher }))
 }
 
 fn process_raw_event(
@@ -138,28 +145,30 @@ fn process_raw_event(
 ) {
     let now = Instant::now();
 
-    for path in &event.paths {
-        if should_ignore(path) {
-            continue;
+    // inotify sends the two individual rename events followed by the pair.
+    if let EventKind::Modify(ModifyKind::Name(RenameMode::Both)) = event.kind {
+        if let [from, to] = event.paths.as_slice() {
+            pending.remove(from);
+            pending.insert(to.clone(), (PendingKind::RenamedBoth { from: from.clone() }, now));
         }
+        return;
+    }
 
+    for path in &event.paths {
         match &event.kind {
             EventKind::Create(create_kind) => {
-                let is_dir = matches!(create_kind, notify::event::CreateKind::Folder);
+                let is_dir = *create_kind == CreateKind::Folder
+                    || (*create_kind == CreateKind::Any && path.is_dir());
                 pending.insert(path.clone(), (PendingKind::Created { is_dir }, now));
             }
             EventKind::Modify(modify_kind) => {
                 match modify_kind {
-                    notify::event::ModifyKind::Name(rename_mode) => {
+                    ModifyKind::Name(rename_mode) => {
                         match rename_mode {
-                            notify::event::RenameMode::Both => {
-                                // inotify provides both paths in event.paths[0] = from, [1] = to.
-                                // We handle this at the event level below, after the per-path loop.
-                            }
-                            notify::event::RenameMode::From => {
+                            RenameMode::From => {
                                 pending.insert(path.clone(), (PendingKind::RenamedFrom, now));
                             }
-                            notify::event::RenameMode::To => {
+                            RenameMode::To => {
                                 pending.insert(path.clone(), (PendingKind::RenamedTo, now));
                             }
                             _ => {
@@ -170,11 +179,16 @@ fn process_raw_event(
                     }
                     _ => {
                         // Data or metadata modification.
-                        // Don't overwrite a Create — the Create already implies new content.
+                        // A create or rename into this path already implies new content.
                         pending
                             .entry(path.clone())
                             .and_modify(|(kind, ts)| {
-                                if !matches!(kind, PendingKind::Created { .. }) {
+                                if !matches!(
+                                    kind,
+                                    PendingKind::Created { .. }
+                                        | PendingKind::RenamedTo
+                                        | PendingKind::RenamedBoth { .. }
+                                ) {
                                     *kind = PendingKind::Modified;
                                 }
                                 *ts = now;
@@ -187,22 +201,6 @@ fn process_raw_event(
                 pending.insert(path.clone(), (PendingKind::Removed, now));
             }
             _ => {}
-        }
-    }
-
-    // Handle RenameMode::Both — event.paths has [from, to].
-    if let EventKind::Modify(notify::event::ModifyKind::Name(notify::event::RenameMode::Both)) =
-        &event.kind
-    {
-        if event.paths.len() == 2 {
-            let from = &event.paths[0];
-            let to = &event.paths[1];
-            if !should_ignore(from) && !should_ignore(to) {
-                // Remove any per-path entries we may have inserted above (the loop
-                // above doesn't insert for RenameMode::Both, but be defensive).
-                pending.remove(from);
-                pending.insert(to.clone(), (PendingKind::RenamedBoth { from: from.clone() }, now));
-            }
         }
     }
 }
@@ -228,32 +226,32 @@ mod tests {
     use notify::Event;
     use std::path::PathBuf;
 
-    // ── should_ignore ────────────────────────────────────────────
-
+    #[cfg(target_os = "linux")]
     #[test]
-    fn ignore_dotfile() {
-        assert!(should_ignore(Path::new("/tmp/.hidden")));
-    }
+    fn recursive_watch_skips_unreadable_child_and_observes_sibling() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
 
-    #[test]
-    fn ignore_backup_tilde() {
-        assert!(should_ignore(Path::new("/tmp/file.md~")));
-    }
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        let sibling = dir.path().join("sibling");
+        fs::create_dir(&blocked).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let registration = spawn_watcher(dir.path(), RecursiveMode::Recursive);
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        let (events, _watcher) = registration.unwrap();
+        let path = sibling.join("new.md");
+        fs::write(&path, "# New").unwrap();
 
-    #[test]
-    fn ignore_swp_case_insensitive() {
-        assert!(should_ignore(Path::new("/tmp/file.SWP")));
-        assert!(should_ignore(Path::new("/tmp/file.swx")));
-    }
-
-    #[test]
-    fn not_ignore_regular_md() {
-        assert!(!should_ignore(Path::new("/tmp/readme.md")));
-    }
-
-    #[test]
-    fn ignore_no_filename() {
-        assert!(should_ignore(Path::new("")));
+        let timeout = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event =
+                events.recv_timeout(timeout.saturating_duration_since(Instant::now())).unwrap();
+            if matches!(event, FsEvent::EntryCreated { path: created, .. } if created == path) {
+                break;
+            }
+        }
     }
 
     // ── process_raw_event ────────────────────────────────────────
@@ -318,30 +316,34 @@ mod tests {
     fn process_rename_both() {
         let mut pending = HashMap::new();
         let mut event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)));
-        event.paths.push(PathBuf::from("/tmp/old.md"));
+        event.paths.push(PathBuf::from("/tmp/.replacement"));
         event.paths.push(PathBuf::from("/tmp/new.md"));
         process_raw_event(&event, &mut pending);
 
+        let edit =
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(PathBuf::from("/tmp/new.md"));
+        process_raw_event(&edit, &mut pending);
+
         // `from` path should be absent.
-        assert!(!pending.contains_key(Path::new("/tmp/old.md")));
+        assert!(!pending.contains_key(Path::new("/tmp/.replacement")));
         // `to` path should have RenamedBoth with the correct `from`.
         let (kind, _) = pending.get(Path::new("/tmp/new.md")).unwrap();
         match kind {
             PendingKind::RenamedBoth { from } => {
-                assert_eq!(from, Path::new("/tmp/old.md"));
+                assert_eq!(from, Path::new("/tmp/.replacement"));
             }
             other => panic!("expected RenamedBoth, got {other:?}"),
         }
     }
 
     #[test]
-    fn process_ignores_dotfile() {
+    fn process_preserves_dotfile_events_for_open_documents() {
         let mut pending = HashMap::new();
         let mut event = Event::new(EventKind::Create(CreateKind::File));
         event.paths.push(PathBuf::from("/tmp/.gitignore"));
         process_raw_event(&event, &mut pending);
 
-        assert!(pending.is_empty());
+        assert!(pending.contains_key(Path::new("/tmp/.gitignore")));
     }
 
     // ── to_fs_event ──────────────────────────────────────────────

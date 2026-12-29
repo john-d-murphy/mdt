@@ -3,9 +3,42 @@
 //! All functions are stateless — they take paths, perform filesystem work,
 //! and return results. No dependency on application state.
 use std::fs::{self, OpenOptions};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Result};
+
+/// Read UTF-8 text from a regular file, enforcing the limit even if it grows during the read.
+pub(crate) fn read_text_file(path: &Path, limit: u64) -> Result<String> {
+    if !fs::metadata(path)?.is_file() {
+        bail!("Not a regular file");
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // The path may have been replaced with a FIFO since the metadata check.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("Not a regular file");
+    }
+    let too_large = || anyhow::anyhow!("File too large (limit: {limit} bytes)");
+    if metadata.len() > limit {
+        return Err(too_large());
+    }
+
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("Binary file, cannot preview"))
+}
 
 /// Reject path inputs that contain `..` components (directory traversal).
 fn reject_dotdot(input: &str) -> Result<()> {

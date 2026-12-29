@@ -42,4 +42,4 @@ The dirty state is visible in the editor interface, so you always know whether y
 
 ## File locking
 
-mdt uses an advisory lock per directory, kept under `$XDG_RUNTIME_DIR/mdt/` (or the temp directory) so the viewed tree is never written to. Directory mode allows one instance per directory: launching a second one on the same directory exits with an error, and pressing `Ctrl+e` in a single-file session on a locked directory shows a message and stays in single-file mode. Single-file mode (`mdt <file>`) takes no lock, so several instances can open the same file.
+mdt uses an advisory lock per directory, kept under `$XDG_RUNTIME_DIR/mdt/` (or the temp directory). The lock file stays in place between runs so every instance uses the same file. The operating system releases the lock when the session closes. Directory mode allows one instance per directory: launching a second one on the same directory exits with an error, and pressing `Ctrl+e` in a single-file session on a locked directory shows a message and stays in single-file mode. Several single-file sessions (`mdt <file>`) can open the same file.

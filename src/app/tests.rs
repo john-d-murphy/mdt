@@ -530,6 +530,28 @@ fn file_launch_opens_non_markdown_file() {
     assert!(app.status_message.is_empty());
 }
 
+#[test]
+fn failed_watch_upgrade_leaves_single_file_mode_and_releases_lock() {
+    use notify::RecursiveMode;
+
+    let dir = TempTestDir::new("mdt-test-single-watch-failure");
+    dir.create_file("test.md", "# Test");
+    let mut app = launch(&dir.path().join("test.md"));
+    let (_events, watcher) =
+        crate::watcher::spawn_watcher(&app.root_path, RecursiveMode::NonRecursive).unwrap();
+    app.watcher = Some(watcher);
+    // A root disappearing before registration must fail the transition.
+    app.root_path = app.root_path.join("missing");
+
+    press_ctrl_e(&mut app);
+
+    assert_eq!(app.session_mode, SessionMode::SingleFile);
+    assert!(!app.show_file_tree);
+    assert!(app.dir_lock.is_none());
+    assert!(app.status_message.contains("failed to watch"));
+    assert!(DirLock::acquire(&app.root_path).is_ok());
+}
+
 #[cfg(unix)]
 #[test]
 fn file_launch_resolves_symlink_to_target_parent() {

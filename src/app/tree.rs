@@ -23,7 +23,12 @@ impl App {
                 return false;
             }
         };
-        let (tree_items, path_map) = match file_tree::build_tree_items(&self.root_path) {
+        let scan = || file_tree::build_tree_items(&self.root_path);
+        let tree = match self.watcher.as_mut() {
+            Some(watcher) => watcher.scan_with_recursive_watch(&self.root_path, scan),
+            None => scan(),
+        };
+        let (tree_items, path_map) = match tree {
             Ok(tree) => tree,
             Err(e) => {
                 self.status_message = format!("{e:#}");

@@ -6,11 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use fs2::FileExt;
 
-/// Exclusive lock on a directory root; the lock file is removed on drop.
+/// Exclusive lock on a directory root, released on drop.
 pub struct DirLock {
-    path: PathBuf,
-    /// Held open to keep the lock. Closed only after `drop` has removed the file.
-    _file: File,
+    file: File,
 }
 
 impl DirLock {
@@ -20,20 +18,24 @@ impl DirLock {
         let file = OpenOptions::new()
             .create(true)
             .write(true)
-            .truncate(true)
+            .truncate(false)
             .open(&path)
             .with_context(|| format!("failed to open lock file {}", path.display()))?;
-        if file.try_lock_exclusive().is_err() {
-            anyhow::bail!("another mdt instance is already running on {}", dir.display());
+        if let Err(error) = FileExt::try_lock_exclusive(&file) {
+            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                anyhow::bail!("another mdt instance is already running on {}", dir.display());
+            }
+            return Err(error).with_context(|| format!("failed to lock {}", path.display()));
         }
-        // Built only once the lock is held, so a failed attempt never removes the file.
-        Ok(Self { path, _file: file })
+        // Keep the file linked so all contenders lock the same inode.
+        Ok(Self { file })
     }
 }
 
 impl Drop for DirLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Release immediately even if a child briefly inherited the descriptor before exec.
+        let _ = FileExt::unlock(&self.file);
     }
 }
 
@@ -77,14 +79,17 @@ mod tests {
     }
 
     #[test]
-    fn drop_removes_the_file() {
+    fn delayed_contender_cannot_lock_a_different_file_after_drop() {
         let dir = TempTestDir::new("mdt-test-lock-drop");
         let lock = DirLock::acquire(dir.path()).unwrap();
-        assert!(lock_path_for(dir.path()).exists());
+        let delayed = OpenOptions::new().write(true).open(lock_path_for(dir.path())).unwrap();
 
         drop(lock);
+        let successor = DirLock::acquire(dir.path()).unwrap();
 
-        assert!(!lock_path_for(dir.path()).exists());
+        assert!(FileExt::try_lock_exclusive(&delayed).is_err());
+        drop(successor);
+        assert!(FileExt::try_lock_exclusive(&delayed).is_ok());
     }
 
     #[test]

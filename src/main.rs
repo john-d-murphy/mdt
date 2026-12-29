@@ -116,13 +116,13 @@ fn main() -> anyhow::Result<()> {
     };
 
     // Branch: stdin mode vs file mode.
-    let (mut app, fs_rx, watcher_handle) = if let Some(content) = stdin_content {
+    let (mut app, fs_rx) = if let Some(content) = stdin_content {
         let mut app = App::from_stdin(content, bg_color);
         app.max_file_size = cli.max_file_size;
         app.max_width = cli.max_width.map(usize::from);
         app.center = cli.center;
         app.note_command.clone_from(&cli.note_command);
-        (app, None, None)
+        (app, None)
     } else {
         let mut app = App::new(&path, bg_color)?;
         app.max_file_size = cli.max_file_size;
@@ -141,10 +141,11 @@ fn main() -> anyhow::Result<()> {
 
         // Spawn filesystem watcher for auto-reload.
         let (rx, handle) = watcher::spawn_watcher(&app.root_path, recursive_mode)?;
+        app.watcher = Some(handle);
 
         // Opened after `max_file_size` is set so the limit applies to it.
         app.open_launch_file();
-        (app, Some(rx), Some(handle))
+        (app, Some(rx))
     };
 
     // --- Terminal setup ---
@@ -162,7 +163,7 @@ fn main() -> anyhow::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    // Install panic hook to restore terminal on panic (the lock file is removed by `Drop`)
+    // Install panic hook to restore terminal on panic.
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
@@ -181,12 +182,7 @@ fn main() -> anyhow::Result<()> {
     drop(syntax_warmup);
 
     // Run event loop; capture result so we always tear down.
-    let result = run_loop(&mut terminal, &mut app, fs_rx.as_ref(), watcher_handle.as_ref());
-
-    // Stop the watcher thread (if any).
-    if let Some(handle) = watcher_handle {
-        handle.shutdown();
-    }
+    let result = run_loop(&mut terminal, &mut app, fs_rx.as_ref());
 
     // --- Terminal teardown (always runs) ---
     disable_raw_mode()?;
@@ -201,10 +197,8 @@ fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     fs_rx: Option<&mpsc::Receiver<watcher::FsEvent>>,
-    watcher_handle: Option<&watcher::WatcherHandle>,
 ) -> anyhow::Result<()> {
     let mut needs_redraw = true;
-    let mut watch_is_shallow = app.session_mode == SessionMode::SingleFile;
 
     loop {
         if needs_redraw {
@@ -245,14 +239,6 @@ fn run_loop(
         // A picture finished being read in the background — show it.
         if app.images.take_decoded() {
             needs_redraw = true;
-        }
-
-        // Widen the watch once a single-file session switches to directory mode.
-        if watch_is_shallow && app.session_mode == SessionMode::Directory {
-            if let Some(handle) = watcher_handle {
-                handle.watch_recursive();
-            }
-            watch_is_shallow = false;
         }
 
         // Drain filesystem watcher events.

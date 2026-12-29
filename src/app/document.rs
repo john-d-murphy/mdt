@@ -44,6 +44,7 @@ fn columns(text: &str, from: usize, to: usize) -> &str {
 /// Current document / preview state.
 pub(crate) struct DocumentState {
     pub(crate) current_file: Option<PathBuf>,
+    pub(crate) file_missing: bool,
     pub(crate) file_content: String,
     pub(crate) rendered_lines: Vec<Line<'static>>,
     pub(crate) rendered_lines_lower: Vec<String>,
@@ -247,6 +248,7 @@ impl DocumentState {
     /// Reset all document state (e.g. after deleting the current file).
     pub(crate) fn clear(&mut self) {
         self.current_file = None;
+        self.file_missing = false;
         self.file_content.clear();
         self.rendered_lines.clear();
         self.rendered_lines_lower.clear();
@@ -271,6 +273,7 @@ mod tests {
             rendered_lines.iter().map(|l| l.to_string().to_lowercase()).collect();
         DocumentState {
             current_file: None,
+            file_missing: false,
             file_content: String::new(),
             rendered_lines,
             rendered_lines_lower,

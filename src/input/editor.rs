@@ -186,7 +186,7 @@ impl App {
             return;
         };
 
-        let content = match std::fs::read_to_string(path) {
+        let content = match crate::file_ops::read_text_file(path, self.max_file_size) {
             Ok(c) => c,
             Err(e) => {
                 self.status_message = format!("Error reading: {e}");
@@ -208,6 +208,7 @@ impl App {
         self.editor.is_dirty = false;
         self.editor.external_change_detected = false;
         self.document.file_content = content;
+        self.document.file_missing = false;
         self.status_message = "reloaded".to_string();
     }
 
@@ -228,6 +229,7 @@ impl App {
         match std::fs::write(&path, &content) {
             Ok(()) => {
                 self.document.file_content = content;
+                self.document.file_missing = false;
                 let (blocks, links) =
                     render_markdown_blocks(&self.document.file_content, path.parent());
                 let width = if self.document.viewport_width > 0 {
